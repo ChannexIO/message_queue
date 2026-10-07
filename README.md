@@ -58,6 +58,24 @@ def handle_message(payload, meta, state) do
 end
 ```
 
+### Telemetry
+
+The RabbitMQ adapter emits `:telemetry` events: a span around each publish,
+each queue delete and each consumed message, a retry event, and the connection `down`, `blocked` and
+`unblocked` events. `MessageQueue.Telemetry` lists every event with its
+measurements and metadata, and `MessageQueue.Telemetry.events/0` returns them.
+
+For Prometheus metrics, add `MessageQueue.PromEx.Plugin` to the PromEx plugins of
+the app. The app must depend on `prom_ex`, because the library declares it optional.
+
+The library writes no log line itself. At start, the application attaches
+`MessageQueue.Telemetry.Logger`, which logs retries, failed publishes, connect
+results and connection changes. To log in the app instead, turn it off:
+
+```elixir
+config :message_queue, default_logger: false
+```
+
 ## Development
 
 ### Running tests

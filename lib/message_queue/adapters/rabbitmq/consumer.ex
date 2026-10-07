@@ -41,8 +41,6 @@ defmodule MessageQueue.Adapters.RabbitMQ.Consumer do
 
       @reconnect_interval to_timeout(second: 10)
 
-      @module_name inspect(__MODULE__)
-
       @impl true
       def init(options) do
         Process.flag(:trap_exit, true)
@@ -65,20 +63,18 @@ defmodule MessageQueue.Adapters.RabbitMQ.Consumer do
              {:ok, _} <- Queue.declare(channel, queue, queue_options ++ [durable: true]),
              :ok <- binding_if_needs(channel, queue, binding_options),
              {:ok, _} <- Basic.consume(channel, queue, nil, consumer_tag: consumer_tag) do
-          Logger.info("[#{@module_name}] Connected to RabbitMQ. Consumer started.")
+          MessageQueue.Telemetry.connect_ok(__MODULE__, %{queue: queue})
           Process.monitor(channel.pid)
           {:noreply, %{channel: channel, options: options}}
         else
           error ->
-            Logger.error("[#{@module_name}] Failed to connect RabbitMQ. Reconnecting later...")
-
+            MessageQueue.Telemetry.connect_error(__MODULE__, error)
             Process.sleep(@reconnect_interval)
             {:noreply, state, {:continue, :connect}}
         end
       catch
         :exit, error ->
-          Logger.error("[#{@module_name}] RabbitMQ error: #{inspect(error)} Reconnecting later...")
-
+          MessageQueue.Telemetry.connect_error(__MODULE__, {:exit, error})
           Process.sleep(@reconnect_interval)
           {:noreply, state, {:continue, :connect}}
       end
@@ -115,7 +111,10 @@ defmodule MessageQueue.Adapters.RabbitMQ.Consumer do
 
       @impl true
       def handle_info({:basic_deliver, payload, meta}, state) do
-        handle_message(payload, meta, state)
+        __MODULE__
+        |> MessageQueue.Telemetry.consume_metadata(state.options[:queue], meta)
+        |> MessageQueue.Telemetry.span_consume(fn -> handle_message(payload, meta, state) end)
+
         {:noreply, state, :hibernate}
       end
 

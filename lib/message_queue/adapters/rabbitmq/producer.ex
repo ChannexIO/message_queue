@@ -8,11 +8,9 @@ defmodule MessageQueue.Adapters.RabbitMQ.Producer do
   alias MessageQueue.Adapters.Producer
   alias MessageQueue.Adapters.RabbitMQ.ProcessRegistry
   alias MessageQueue.Adapters.RabbitMQ.ProducerWorker
+  alias MessageQueue.Telemetry
   alias MessageQueue.Utils
 
-  require Logger
-
-  @module_name inspect(__MODULE__)
   @default_workers_count 2
   @workers_index_counter Module.concat(__MODULE__, WorkersIndexCounter)
 
@@ -20,8 +18,12 @@ defmodule MessageQueue.Adapters.RabbitMQ.Producer do
 
   @impl Producer
   def publish(message, queue, options) do
-    retry(current_monotonic_time(), options[:message_id], fn ->
-      request_worker({:publish, message, queue, options})
+    message_id = options[:message_id]
+
+    :publish
+    |> Telemetry.publish_metadata(queue, 1, message_id)
+    |> Telemetry.span_publish(fn ->
+      retry(:publish, message_id, fn -> request_worker({:publish, message, queue, options}) end)
     end)
   end
 
@@ -29,15 +31,23 @@ defmodule MessageQueue.Adapters.RabbitMQ.Producer do
   def publish_all([], _options), do: :ok
 
   def publish_all(messages, options) do
-    retry(current_monotonic_time(), options[:message_id], fn ->
-      request_worker({:publish_all, messages, options})
+    message_id = options[:message_id]
+
+    :publish_all
+    |> Telemetry.publish_metadata(nil, length(messages), message_id)
+    |> Telemetry.span_publish(fn ->
+      retry(:publish_all, message_id, fn -> request_worker({:publish_all, messages, options}) end)
     end)
   end
 
   @impl Producer
   def delete_queue(queue, options) do
-    retry(current_monotonic_time(), options[:message_id], fn ->
-      request_worker({:delete_queue, queue, options})
+    message_id = options[:message_id]
+
+    queue
+    |> Telemetry.delete_queue_metadata(message_id)
+    |> Telemetry.span_delete_queue(fn ->
+      retry(:delete_queue, message_id, fn -> request_worker({:delete_queue, queue, options}) end)
     end)
   end
 
@@ -130,21 +140,19 @@ defmodule MessageQueue.Adapters.RabbitMQ.Producer do
     :ets.update_counter(@workers_index_counter, :worker_index, update_operation, default)
   end
 
-  defp retry(start_time, message_id, fun, attempt \\ 0) do
+  defp retry(operation, message_id, fun) do
     %{}
+    |> Map.put(:operation, operation)
     |> Map.put(:message_id, message_id)
-    |> Map.put(:attempt, attempt)
-    |> Map.put(:start_time, start_time)
+    |> Map.put(:attempt, 0)
+    |> Map.put(:start_time, current_monotonic_time())
     |> Map.put(:fun, fun)
     |> retry(fun.())
   end
 
-  defp retry(params, :ok) when params.attempt == 0, do: :ok
-
-  defp retry(params, :ok) do
-    log_retry_success(params)
-    :ok
-  end
+  # Returns `{result, retry_info}`: the span reports the retry count and the
+  # message id, which the first retry creates when the caller gave none.
+  defp retry(params, :ok), do: {:ok, retry_info(params)}
 
   defp retry(params, {:error, error}) when params.attempt == 0 do
     retry_params = Utils.producer_retry_params()
@@ -167,62 +175,37 @@ defmodule MessageQueue.Adapters.RabbitMQ.Producer do
   end
 
   defp retry(params) when params.retry do
-    log_retry_warning(params)
+    Telemetry.retry(params)
     Process.sleep(params.delay)
     retry(params, params.fun.())
   end
 
-  defp retry(params) do
-    log_retry_warning(params)
-    {:error, params.error}
-  end
+  defp retry(params), do: {{:error, params.error}, retry_info(params)}
+
+  defp retry_info(params), do: %{retries: params.attempt, message_id: params.message_id}
 
   defp set_retry_delay(params) do
     now = current_monotonic_time()
     delay = delay_for_error_request(params)
     elapsed = now - params.start_time
-    remain = ms_to_sec(params.max_total_time - elapsed)
+    remaining = params.max_total_time - elapsed
 
     cond do
       elapsed + delay <= params.max_total_time ->
-        warning_info = "retry $attempt in $delay ms ($remain s left), error: $error"
+        schedule_retry(params, delay, remaining, false)
 
-        params
-        |> Map.update!(:attempt, &(&1 + 1))
-        |> Map.put(:retry, true)
-        |> Map.put(:warning, warning_info)
-        |> Map.put(:delay, delay)
-        |> Map.put(:remain, remain)
-
-      params.max_total_time - elapsed > params.buffer_time ->
-        warning_info = "final retry $attempt in $delay ms ($remain s left), error: $error"
-        adjusted_delay = params.max_total_time - elapsed - jitter(params.buffer_time)
-
-        params
-        |> Map.update!(:attempt, &(&1 + 1))
-        |> Map.put(:retry, true)
-        |> Map.put(:warning, warning_info)
-        |> Map.put(:delay, adjusted_delay)
-        |> Map.put(:remain, remain)
+      remaining > params.buffer_time ->
+        schedule_retry(params, remaining - jitter(params.buffer_time), remaining, true)
 
       true ->
-        warning_info = "giving up after $attempt attempts, elapsed $elapsed ms, error: $error"
-
-        params
-        |> Map.put(:retry, false)
-        |> Map.put(:elapsed, elapsed)
-        |> Map.put(:warning, warning_info)
+        Map.put(params, :retry, false)
     end
   end
 
-  defp log_retry_warning(params) do
-    "#{@module_name} $message_id: #{params.warning}"
-    |> Utils.interpolate_template(params)
-    |> Logger.warning()
-  end
-
-  defp log_retry_success(params) do
-    Logger.info("#{@module_name} #{params.message_id}: success on attempt #{params.attempt}")
+  defp schedule_retry(params, delay, remaining, final) do
+    params
+    |> Map.update!(:attempt, &(&1 + 1))
+    |> Map.merge(%{retry: true, delay: delay, remaining: remaining, final: final})
   end
 
   defp set_message_id(nil) do
@@ -234,8 +217,6 @@ defmodule MessageQueue.Adapters.RabbitMQ.Producer do
   defp set_message_id(message_id), do: message_id
 
   defp current_monotonic_time, do: System.monotonic_time(:millisecond)
-
-  defp ms_to_sec(ms), do: Float.round(ms / 1000, 1)
 
   defp delay_for_error_request(params) do
     2

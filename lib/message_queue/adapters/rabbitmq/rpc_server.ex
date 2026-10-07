@@ -5,8 +5,7 @@ defmodule MessageQueue.Adapters.RabbitMQ.RPCServer do
   use GenServer
 
   alias MessageQueue.RPCClient.Command
-
-  require Logger
+  alias MessageQueue.Telemetry
 
   @reconnect_interval to_timeout(second: 10)
 
@@ -32,14 +31,14 @@ defmodule MessageQueue.Adapters.RabbitMQ.RPCServer do
       Process.monitor(channel.pid)
       {:noreply, channel, :hibernate}
     else
-      _error ->
-        Logger.error("[RPCServer] Failed to connect RabbitMQ. Reconnecting later...")
+      error ->
+        Telemetry.connect_error(__MODULE__, error)
         Process.sleep(@reconnect_interval)
         {:noreply, state, {:continue, :connect}}
     end
   catch
     :exit, error ->
-      Logger.error("[RPCServer] RabbitMQ error: #{inspect(error)}. Reconnecting later...")
+      Telemetry.connect_error(__MODULE__, {:exit, error})
       Process.sleep(@reconnect_interval)
       {:noreply, state, {:continue, :connect}}
   end

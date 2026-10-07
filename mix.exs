@@ -27,9 +27,14 @@ defmodule MessageQueue.MixProject do
 
   defp deps do
     [
-      {:amqp, "~> 4.1"},
+      {:amqp, "~> 4.3"},
       {:jason, "~> 1.4"},
       {:nimble_options, "~> 0.4 or ~> 1.0"},
+      {:telemetry, "~> 1.0"},
+      {:prom_ex, "~> 1.12", optional: true},
+      # PromEx compiles PromEx.Plug only when Plug is present. The consuming app
+      # brings Plug at runtime, so the library needs it only to compile.
+      {:plug, "~> 1.20", only: [:dev, :test], runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:dialyxir, "~> 1.4", only: [:dev], runtime: false},
       {:styler, "~> 1.0", only: [:dev, :test], runtime: false},
