@@ -6,8 +6,7 @@ defmodule MessageQueue.Adapters.RabbitMQ.Connection do
   use GenServer
 
   alias AMQP.Connection
-
-  require Logger
+  alias MessageQueue.Telemetry
 
   @reconnect_interval to_timeout(second: 10)
   @call_limit to_timeout(second: 2)
@@ -54,29 +53,47 @@ defmodule MessageQueue.Adapters.RabbitMQ.Connection do
 
   @impl true
   def handle_info({:DOWN, _, :process, pid, reason}, connections) do
-    case Enum.reject(connections, &(&1.connection.pid == pid)) do
-      [] ->
-        {:stop, {:connection_lost, reason}, nil}
+    remaining = Enum.reject(connections, &(&1.connection.pid == pid))
+    Telemetry.connection_down(reason, length(remaining))
 
-      connections ->
-        {:noreply, connections}
+    case remaining do
+      [] -> {:stop, {:connection_lost, reason}, nil}
+      connections -> {:noreply, connections}
     end
+  end
+
+  # The broker blocks every publishing connection on one alarm, so the pool
+  # reports the state once and does not track it per connection.
+  @impl true
+  def handle_info({:"connection.blocked", reason}, connections) do
+    Telemetry.connection_blocked(reason)
+    {:noreply, connections}
+  end
+
+  @impl true
+  def handle_info({:"connection.unblocked"}, connections) do
+    Telemetry.connection_unblocked()
+    {:noreply, connections}
   end
 
   defp connect(connection_details, connections) do
     case Connection.open(connection_details) do
       {:ok, conn} ->
         Process.monitor(conn.pid)
+        # This process lives as long as the pool. A replaced or dead handler
+        # can close the connection (amqp 4.3.0 `register_blocked_handler/2`).
+        :ok = Connection.register_blocked_handler(conn, self())
+        Telemetry.connect_ok(__MODULE__, %{connection: conn.pid})
         {:noreply, [%{connection: conn, call_count: 0} | connections]}
 
-      _error ->
-        Logger.error("[Connection] Failed to connect RabbitMQ. Reconnecting later...")
+      error ->
+        Telemetry.connect_error(__MODULE__, error)
         Process.sleep(@reconnect_interval)
         {:noreply, connections, {:continue, :add_connect}}
     end
   catch
     :exit, error ->
-      Logger.error("[Connection] RabbitMQ error: #{inspect(error)} Reconnecting later...")
+      Telemetry.connect_error(__MODULE__, {:exit, error})
       Process.sleep(@reconnect_interval)
       {:noreply, connections, {:continue, :add_connect}}
   end

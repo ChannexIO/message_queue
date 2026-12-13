@@ -6,8 +6,7 @@ defmodule MessageQueue.Adapters.RabbitMQ.ProducerWorker do
 
   alias MessageQueue.Adapters.RabbitMQ.ProcessRegistry
   alias MessageQueue.Message
-
-  require Logger
+  alias MessageQueue.Telemetry
 
   @reconnect_interval to_timeout(second: 10)
 
@@ -35,11 +34,11 @@ defmodule MessageQueue.Adapters.RabbitMQ.ProducerWorker do
       ProcessRegistry.register(:producer_workers, chan)
       Process.monitor(conn.pid)
       Process.monitor(chan.pid)
-      Logger.info("[ProducerWorker] started #{inspect(conn.pid)} #{inspect(chan.pid)}")
+      Telemetry.connect_ok(__MODULE__, %{connection: conn.pid, channel: chan.pid})
       {:noreply, %{chan: chan}}
     else
-      {:error, _} ->
-        Logger.error("[ProducerWorker] Failed to connect RabbitMQ. Reconnecting later...")
+      {:error, _} = error ->
+        Telemetry.connect_error(__MODULE__, error)
         Process.sleep(@reconnect_interval)
         {:noreply, state, {:continue, :connect}}
     end

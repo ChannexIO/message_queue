@@ -8,8 +8,7 @@ defmodule MessageQueue.Adapters.RabbitMQ.RPCClient do
 
   alias MessageQueue.RPCClient.Request
   alias MessageQueue.RPCClient.Response
-
-  require Logger
+  alias MessageQueue.Telemetry
 
   @reconnect_interval to_timeout(second: 10)
   @call_timeout to_timeout(second: 35)
@@ -45,14 +44,14 @@ defmodule MessageQueue.Adapters.RabbitMQ.RPCClient do
       Process.monitor(channel.pid)
       {:noreply, %{channel: channel, queue: queue, calls: %{}}}
     else
-      _error ->
-        Logger.error("[RPCClient] Failed to connect RabbitMQ. Reconnecting later...")
+      error ->
+        Telemetry.connect_error(__MODULE__, error)
         Process.sleep(@reconnect_interval)
         {:noreply, state, {:continue, :connect}}
     end
   catch
     :exit, error ->
-      Logger.error("[RPCClient] RabbitMQ error: #{inspect(error)}. Reconnecting later...")
+      Telemetry.connect_error(__MODULE__, {:exit, error})
       Process.sleep(@reconnect_interval)
       {:noreply, state, {:continue, :connect}}
   end
